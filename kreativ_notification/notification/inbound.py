@@ -1464,75 +1464,30 @@ def _send_text(chat_id: str, text: str) -> bool:
 # WhatsApp Punch In/Out
 # ---------------------------------------------------------------------------
 
-# Regex patterns for punch messages
-_PUNCH_KEYWORD_TIME = re.compile(
-    r'(?i)^(in|out)\s+(\d{1,2})[:\s]?(\d{2})\s*(am|pm|a\.m\.|p\.m\.)?$'
+# Punch parsing lives in its own module so it can be unit-tested without a
+# site and without pulling in Frappe. It understands every shape the floor
+# actually sends, not just the four the original regex accepted - a dropped
+# punch is invisible and costs the employee a full day's pay.
+from kreativ_notification.notification.punch_parser import (  # noqa: E402
+    parse_punch_message as _parse_punch_message,
+    parse_punches as _parse_punches,
 )
-_PUNCH_KEYWORD_ONLY = re.compile(r'(?i)^(in|out)$')
-_PUNCH_TIME_ONLY = re.compile(
-    r'^(\d{1,2})[:\s]?(\d{2})\s*(am|pm|a\.m\.|p\.m\.)?$', re.IGNORECASE
-)
-_PUNCH_BARE_DIGITS = re.compile(r'^(\d{3,4})$')
+
+# A punch that repeats the previous punch in the SAME direction inside this
+# many minutes is a double-send, not new information. A punch that changes
+# direction is always accepted - see the comment in _try_whatsapp_punch.
+PUNCH_DEDUP_MINUTES = 30
 
 
-def _parse_punch_message(text: str) -> dict | None:
-    """Parse punch direction + time from a WhatsApp message.
+def _resolve_punch_time(hour: int, minute: int, meridian: str | None,
+                        on_date: str | None = None) -> "datetime":
+    """Convert parsed hour/minute/meridian to a datetime.
 
-    Returns {"direction": "IN"/"OUT"/None, "hour": int, "minute": int,
-             "meridian": "am"/"pm"/None} or None if not a punch message.
+    `on_date` is "YYYY-MM-DD" when the message named a date; otherwise the
+    punch is today.
     """
-    text = text.strip()
-
-    # Pattern 1: keyword + time — "in 8:20", "out 3:50pm", "in 1550"
-    m = _PUNCH_KEYWORD_TIME.match(text)
-    if m:
-        return {
-            "direction": m.group(1).upper(),
-            "hour": int(m.group(2)),
-            "minute": int(m.group(3)),
-            "meridian": m.group(4),
-        }
-
-    # Pattern 2: keyword only — "in", "out"
-    m = _PUNCH_KEYWORD_ONLY.match(text)
-    if m:
-        return {
-            "direction": m.group(1).upper(),
-            "hour": None,
-            "minute": None,
-            "meridian": None,
-        }
-
-    # Pattern 3: time only — "8:20", "3:50pm", "15:50"
-    m = _PUNCH_TIME_ONLY.match(text)
-    if m:
-        return {
-            "direction": None,
-            "hour": int(m.group(1)),
-            "minute": int(m.group(2)),
-            "meridian": m.group(3),
-        }
-
-    # Pattern 4: bare 3-4 digits — "820", "1550"
-    m = _PUNCH_BARE_DIGITS.match(text)
-    if m:
-        digits = m.group(1)
-        if len(digits) == 3:
-            hour = int(digits[0])
-            minute = int(digits[1:])
-        else:
-            hour = int(digits[:2])
-            minute = int(digits[2:])
-        if 0 <= hour <= 23 and 0 <= minute <= 59:
-            return {"direction": None, "hour": hour, "minute": minute, "meridian": None}
-
-    return None
-
-
-def _resolve_punch_time(hour: int, minute: int, meridian: str | None) -> "datetime":
-    """Convert parsed hour/minute/meridian to a datetime for today."""
     now = now_datetime()
-    today = getdate(now)
+    today = on_date or getdate(now)
 
     # Normalize 12h → 24h
     if meridian:
@@ -1544,7 +1499,7 @@ def _resolve_punch_time(hour: int, minute: int, meridian: str | None) -> "dateti
 
     # If no meridian and hour looks like 24h (> 12), use as-is
     # If no meridian and hour <= 12, assume work-hour context:
-    #   hour < 8 → AM, hour >= 8 → AM (most punches are AM/PM pairs)
+    #   hour < 8 → PM (night shift), hour >= 8 → AM (day shift)
     #   The user can always send "3:50pm" to be explicit.
 
     return get_datetime(f"{today} {hour:02d}:{minute:02d}:00")
@@ -1599,9 +1554,16 @@ def _try_whatsapp_punch(reply_to: str, message_text: str) -> bool:
 
     Returns True if the message was consumed (punch or punch-related response),
     False if it should fall through to bot commands.
+
+    ONE MESSAGE CAN CARRY MORE THAN ONE PUNCH. "In time :10:05 am Out time
+    :08:10 pm" is two punches, and it is how the night-shift workers report
+    a whole shift. The old parser only understood a single bare keyword and
+    dropped those messages entirely, so HR-EMP-8 lost 2026-11-02 and
+    2026-11-03 completely - 19.58 hours paid as absent, with nothing
+    anywhere saying so.
     """
-    parsed = _parse_punch_message(message_text)
-    if not parsed:
+    parsed_list = _parse_punches(message_text)
+    if not parsed_list:
         return False
 
     # Get employee by phone
@@ -1612,95 +1574,117 @@ def _try_whatsapp_punch(reply_to: str, message_text: str) -> bool:
     employee_name = emp["name"]
     employee_display = emp.get("employee_name") or employee_name
 
-    # Resolve direction
-    direction = parsed["direction"]
-
-    # Resolve time
-    if parsed["hour"] is not None:
-        punch_time = _resolve_punch_time(parsed["hour"], parsed["minute"], parsed["meridian"])
-    else:
-        punch_time = now_datetime()
-
-    # Reject future time
     now = now_datetime()
-    if punch_time > now:
-        _send_text(reply_to, "Cannot punch for a future time. Please enter the actual time.")
-        return True
+    recorded = []
+    for parsed in parsed_list:
+        direction = parsed["direction"]
 
-    # Auto-detect direction if not specified
-    if direction is None:
-        today_start = getdate(now)
-        last = frappe.get_all(
+        # Resolve time
+        if parsed["hour"] is not None:
+            punch_time = _resolve_punch_time(
+                parsed["hour"], parsed["minute"], parsed["meridian"], parsed.get("date")
+            )
+        else:
+            punch_time = now_datetime()
+
+        # Reject future time
+        if punch_time > now:
+            _send_text(reply_to, "Cannot punch for a future time. Please enter the actual time.")
+            return True
+
+        # Auto-detect direction if not specified, from the last punch that
+        # happened AT OR BEFORE this one. A punch later in the day must not
+        # decide the direction of an earlier one.
+        if direction is None:
+            day_start = getdate(punch_time)
+            last = frappe.get_all(
+                "Employee Checkin",
+                filters={
+                    "employee": employee_name,
+                    "time": ["between", [str(day_start), str(punch_time)]],
+                },
+                fields=["log_type"],
+                order_by="time desc",
+                limit=1,
+            )
+            if not last or last[0].log_type == "OUT":
+                direction = "IN"
+            else:
+                direction = "OUT"
+
+        # Dedup: refuse a punch that repeats the last punch in the SAME
+        # direction inside a short window - that is a double-send, and the
+        # floor does send those ("Out" three times in a row).
+        #
+        # THE OLD RULE REFUSED ANY SECOND WHATSAPP PUNCH WITHIN 60 MINUTES,
+        # WHATEVER THE DIRECTION. That silently threw away a real punch:
+        # on 2026-11-06 HR-EMP-129 punched IN at 09:02 and OUT at 09:13, and
+        # the OUT was refused with "Already punched (IN) at 09:02". Across
+        # the whole OpenWA log 11 of the 15 rejections threw away a punch
+        # that changed direction. A direction change is never a double-send,
+        # so it must always be accepted.
+        #
+        # The window is 30 minutes, which covers every retry burst in the
+        # message log (the longest gap between two identical "Out" messages
+        # was 16 minutes). It deliberately looks at punches from EVERY
+        # source: a WhatsApp "Out" that repeats a device punch the employee
+        # already made is still a double-send.
+        cutoff = add_to_date(punch_time, minutes=-PUNCH_DEDUP_MINUTES)
+        recent = frappe.get_all(
             "Employee Checkin",
             filters={
                 "employee": employee_name,
-                "time": [">=", str(today_start)],
+                "time": ["between", [str(cutoff), str(punch_time)]],
             },
-            fields=["log_type"],
+            fields=["time", "log_type"],
             order_by="time desc",
             limit=1,
         )
-        if not last or last[0].log_type == "OUT":
-            direction = "IN"
-        else:
-            direction = "OUT"
+        if recent and recent[0].log_type == direction:
+            _send_text(
+                reply_to,
+                f"Already punched ({recent[0].log_type}) at "
+                f"{format_datetime(recent[0].time, 'HH:mm')}",
+            )
+            continue
 
-    # Dedup: reject if same employee has a WhatsApp punch within 60 minutes
-    cutoff = add_to_date(now, minutes=-60)
-    recent = frappe.get_all(
-        "Employee Checkin",
-        filters={
-            "employee": employee_name,
-            "device_id": "WhatsApp",
-            "time": [">=", str(cutoff)],
-        },
-        fields=["time", "log_type"],
-        order_by="time desc",
-        limit=1,
-    )
-    if recent:
-        _send_text(
-            reply_to,
-            f"Already punched ({recent[0].log_type}) at "
-            f"{format_datetime(recent[0].time, 'HH:mm')}",
+        # Create Employee Checkin
+        try:
+            checkin = frappe.get_doc({
+                "doctype": "Employee Checkin",
+                "employee": employee_name,
+                "time": punch_time,
+                "log_type": direction,
+                "device_id": "WhatsApp",
+                "skip_auto_attendance": 0,
+            })
+            checkin.insert(ignore_permissions=True)
+            frappe.db.commit()
+        except Exception:
+            frappe.log_error(
+                title="WhatsApp Punch Insert Error",
+                message=frappe.get_traceback(),
+            )
+            _send_text(reply_to, "Failed to record punch. Please try again.")
+            return True
+
+        # Send confirmation via existing notification flow (separate try so
+        # notification failure never loses the punch).
+        try:
+            from kreativ_notification.notification.employee_notifications import notify_checkin
+            notify_checkin(checkin.name)
+        except Exception:
+            frappe.log_error(
+                title="WhatsApp Punch Notification Error",
+                message=frappe.get_traceback(),
+            )
+
+        frappe.logger().info(
+            f"WhatsApp punch: {direction} for {employee_name} at {punch_time} "
+            f"(checkin: {checkin.name})"
         )
-        return True
+        recorded.append(checkin.name)
 
-    # Create Employee Checkin
-    try:
-        checkin = frappe.get_doc({
-            "doctype": "Employee Checkin",
-            "employee": employee_name,
-            "time": punch_time,
-            "log_type": direction,
-            "device_id": "WhatsApp",
-            "skip_auto_attendance": 0,
-        })
-        checkin.insert(ignore_permissions=True)
-        frappe.db.commit()
-    except Exception:
-        frappe.log_error(
-            title="WhatsApp Punch Insert Error",
-            message=frappe.get_traceback(),
-        )
-        _send_text(reply_to, "Failed to record punch. Please try again.")
-        return True
-
-    # Send confirmation via existing notification flow (separate try so
-    # notification failure never loses the punch).
-    try:
-        from kreativ_notification.notification.employee_notifications import notify_checkin
-        notify_checkin(checkin.name)
-    except Exception:
-        frappe.log_error(
-            title="WhatsApp Punch Notification Error",
-            message=frappe.get_traceback(),
-        )
-
-    frappe.logger().info(
-        f"WhatsApp punch: {direction} for {employee_name} at {punch_time} "
-        f"(checkin: {checkin.name})"
-    )
     return True
 
 
