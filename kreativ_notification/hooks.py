@@ -63,26 +63,37 @@ scheduler_events = {
             "kreativ_notification.notification.dispatcher.process_due_retries",
             "kreativ_notification.notification.dispatcher.recover_stuck_processing",
         ],
-        # fallback channel escalation + channel health
+        # fallback channel escalation + channel health + delivery-status sync
         "*/5 * * * *": [
             "kreativ_notification.notification.dispatcher.process_fallbacks",
             "kreativ_notification.kreativ_notification.doctype.notification_channel.notification_channel.check_all_channels",
-        ],
-        # Auto-refresh OpenWA session status (updates session_status field in OpenWA Settings)
-        "*/10 * * * *": [
-            "kreativ_notification.kreativ_notification.doctype.openwa_settings.openwa_settings.auto_refresh_session_status",
-        ],
-        # NEW — moved here from kreativ_attendance/hooks.py. Safety net for
-        # checkin notifications whose original enqueue was lost. Transport
-        # retries are handled by the dispatcher; this only re-feeds punches
-        # that never reached dispatch(). Idempotent (dispatch dedupes on
-        # checkin:{name}).
-        "*/10 * * * *": [
-            "kreativ_notification.notification.employee_notifications.retry_missed_notifications",
-        ],
-        # Sync Delivered/Read status back to Employee Checkin whatsapp_sent field
-        "*/5 * * * *": [
             "kreativ_notification.notification.dispatcher.sync_delivery_status",
+        ],
+        # OpenWA session housekeeping + missed-punch notification safety net.
+        #
+        # NOTE: every cron expression must appear EXACTLY ONCE in this dict.
+        # This file used to list "*/5 * * * *" and "*/10 * * * *" twice each,
+        # and a Python dict literal silently keeps only the LAST one - so
+        # `check_all_channels`, `auto_refresh_session_status` and anything
+        # added under a repeated key were dropped from the hook config and
+        # never installed as a Scheduled Job Type. They kept running only
+        # because older rows survive in the database. Keep one list per
+        # expression and add to it.
+        "*/10 * * * *": [
+            # Auto-refresh OpenWA session status (updates session_status field in OpenWA Settings)
+            "kreativ_notification.kreativ_notification.doctype.openwa_settings.openwa_settings.auto_refresh_session_status",
+            # A `failed` OpenWA session is TERMINAL in OpenWA - its own liveness
+            # watchdog never reconnects one. Without this, the WhatsApp channel
+            # stays dead until a human notices: kreativ316 sat failed for 24h on
+            # 2026-12-12 and kreativ216 for four days, silently swallowing every
+            # employee punch confirmation. The saved credentials survive, so a
+            # plain start brings it back - no QR scan needed.
+            "kreativ_notification.notification.session_watchdog.restart_failed_sessions",
+            # Safety net for checkin notifications whose original enqueue was
+            # lost. Transport retries are handled by the dispatcher; this only
+            # re-feeds punches that never reached dispatch(). Idempotent
+            # (dispatch dedupes on checkin:{name}).
+            "kreativ_notification.notification.employee_notifications.retry_missed_notifications",
         ],
         # Inbound webhook health check - verify OpenWA gateway is reachable
         "0 * * * *": [
