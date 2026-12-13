@@ -197,11 +197,18 @@ class OpenWADriver(BaseChannelDriver):
             return {"healthy": False, "status": "unconfigured",
                     "detail": client.get("error") or "No base URL / API key"}
         try:
-            status = (client.get_session_state() or {}).get("status", "unknown").lower()
+            state = client.get_session_state() or {}
+            status = (state.get("status") or "unknown").strip().lower()
+            detail = state.get("detail") or state.get("lastError") or ""
+            if status == "unknown" and not detail:
+                # Never report a bare "unknown": a check that could not
+                # determine the state must say so, so it is not mistaken for
+                # a confirmed outage.
+                detail = "could not determine the session state"
             return {
                 "healthy": status in ("ready", "connected"),
                 "status": status,
-                "detail": "",
+                "detail": str(detail)[:400],
             }
         except Exception as e:
             return {"healthy": False, "status": "error", "detail": str(e)}

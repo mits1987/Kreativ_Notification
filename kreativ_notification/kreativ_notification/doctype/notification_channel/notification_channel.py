@@ -58,26 +58,46 @@ def check_all_channels():
     fallback channel if one goes down."""
     channels = frappe.get_all("Notification Channel", filters={"enabled": 1}, pluck="name")
     unhealthy = []
+    indeterminate = []
     for name in channels:
         health = _check_and_store(name)
-        if not health.get("healthy"):
+        if health.get("healthy"):
+            continue
+        status = (health.get("status") or "").strip().lower()
+        if status in ("unknown", ""):
+            # We could not determine the state. That is NOT the same as
+            # "down" - a check that cannot read the gateway must not be
+            # reported to the admin as an outage, hour after hour. It is
+            # logged instead, where it is visible but does not cry wolf.
+            indeterminate.append((name, health))
+        else:
             unhealthy.append((name, health))
 
     if unhealthy:
         _alert_admin(unhealthy)
 
+    if indeterminate:
+        frappe.log_error(
+            title="Notification channel health indeterminate",
+            message="\n".join(
+                "- {0}: {1} {2}".format(
+                    name, h.get("status"), h.get("detail", "")
+                )
+                for name, h in indeterminate
+            ),
+        )
+
 
 def _alert_admin(unhealthy: list):
     """Email the admin about down channels — deliberately NOT via the
     broken channel itself."""
-    lines = [f"- {name}: {h.get('status')} {h.get('detail', '')}" for name, h in unhealthy]
+    lines = [f"- {name}: {h.get('status')} {h.get('detail', '')}".strip() for name, h in unhealthy]
     subject = "Notification channel unhealthy: " + ", ".join(n for n, _h in unhealthy)
 
     # Throttle: one alert per hour per set of down channels
     cache_key = "notif_channel_alert:" + ",".join(sorted(n for n, _h in unhealthy))
     if frappe.cache().get_value(cache_key):
         return
-    frappe.cache().set_value(cache_key, 1, expires_in_sec=3600)
 
     try:
         from frappe.utils.user import get_system_managers
@@ -93,6 +113,12 @@ def _alert_admin(unhealthy: list):
     except Exception:
         frappe.log_error(title="Channel health alert failed",
                          message=frappe.get_traceback())
+        return
+
+    # Only start the throttle once the alert has actually been sent, so a
+    # failed send is retried on the next tick instead of being swallowed
+    # for an hour.
+    frappe.cache().set_value(cache_key, 1, expires_in_sec=3600)
 
 
 @frappe.whitelist()

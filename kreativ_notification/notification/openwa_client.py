@@ -355,18 +355,66 @@ class OpenWAClient:
             return {"status": "error", "message": str(e)}
 
     def get_session_state(self) -> dict:
-        """GET /api/sessions/{id}/status -> {"status": ..., ...} (never throws)."""
+        """The session's connection state. Never throws.
+
+        WHY NOT `/api/sessions/{id}/status`:
+        That endpoint means WhatsApp **status** (story) broadcasts, not the
+        state of the session. It answers `{"statuses": [...]}` - a list of
+        status updates, with no "status" key at all. Reading it as the
+        session state made every health check report the channel as
+        unhealthy with the status "unknown", which mailed the admin every
+        hour while the session was perfectly fine.
+
+        The session's connection state lives on `/api/sessions/{id}`.
+        """
         self._ensure_configured()
-        url = "{0}/api/sessions/{1}/status".format(self.base_url, self.session_id)
         session = _get_session()
+        headers = {"X-API-Key": self.api_key}
+
+        # 1. the session document itself
         try:
-            r = session.get(url, headers={"X-API-Key": self.api_key}, timeout=10)
-            if r.status_code == 404:
-                return {"status": "not_found"}
+            r = session.get(
+                "{0}/api/sessions/{1}".format(self.base_url, self.session_id),
+                headers=headers, timeout=10,
+            )
             if r.ok:
                 data = r.json() if r.content else {}
-                return data if isinstance(data, dict) else {"status": "unknown"}
-            return {"status": "error", "detail": "HTTP {0}".format(r.status_code)}
+                if isinstance(data, dict) and data.get("status"):
+                    return data
+                return {
+                    "status": "unknown",
+                    "detail": "the session document carried no status field",
+                }
+            if r.status_code != 404:
+                return {"status": "error", "detail": "HTTP {0}".format(r.status_code)}
+            # 404 -> the id is unknown; the list endpoint may still have it
+        except Exception as e:
+            return {"status": "error", "detail": str(e)}
+
+        # 2. fall back to the session list and find ours in it
+        try:
+            r = session.get(
+                "{0}/api/sessions".format(self.base_url), headers=headers, timeout=10
+            )
+            if not r.ok:
+                return {
+                    "status": "error",
+                    "detail": "HTTP {0} (session list)".format(r.status_code),
+                }
+            payload = r.json()
+            if isinstance(payload, list):
+                sessions = payload
+            elif isinstance(payload, dict):
+                sessions = payload.get("sessions") or payload.get("data") or []
+            else:
+                sessions = []
+            for item in sessions:
+                if isinstance(item, dict) and item.get("id") == self.session_id:
+                    return item
+            return {
+                "status": "not_found",
+                "detail": "session {0} is not in the session list".format(self.session_id),
+            }
         except Exception as e:
             return {"status": "error", "detail": str(e)}
 
